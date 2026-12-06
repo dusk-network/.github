@@ -1,0 +1,103 @@
+name: Setup Private Git Access
+description: >-
+  Mint a short-lived, read-only GitHub App installation token scoped to specific
+  repositories and configure isolated per-job git credentials.
+
+inputs:
+  client-id:
+    description: GitHub App Client ID (e.g. vars.DUSK_CI_READER_CLIENT_ID).
+    required: true
+  private-key:
+    description: GitHub App private key PEM (e.g. secrets.DUSK_CI_READER_PRIVATE_KEY).
+    required: true
+  repositories:
+    description: Comma- or newline-separated repository names in the current org (required).
+    required: true
+  configure-git:
+    description: Configure isolated per-job git credentials and CARGO_NET_GIT_FETCH_WITH_CLI.
+    required: false
+    default: 'true'
+
+outputs:
+  token:
+    description: Short-lived read-only GitHub App installation token (auto-revoked post-job).
+    value: ${{ steps.app-token.outputs.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate repositories
+      id: repos
+      shell: bash
+      env:
+        INPUT_REPOS: ${{ inputs.repositories }}
+      run: |
+        set -euo pipefail
+        repos=()
+        while IFS= read -r item || [[ -n "$item" ]]; do
+          item="${item//$'\r'/}"
+          item="${item#"${item%%[![:space:]]*}"}"
+          item="${item%"${item##*[![:space:]]}"}"
+          [[ -z "$item" ]] && continue
+          if [[ "$item" == "." || "$item" == ".." || ! "$item" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid repository name '$item'" >&2
+            exit 1
+          fi
+          repos+=("$item")
+        done < <(tr ',' '\n' <<< "$INPUT_REPOS")
+        if [[ "${#repos[@]}" -eq 0 ]]; then
+          echo "::error::Input 'repositories' must list at least one repository" >&2
+          exit 1
+        fi
+        echo "csv=$(IFS=','; echo "${repos[*]}")" >> "$GITHUB_OUTPUT"
+
+    - name: Mint scoped read-only GitHub App token
+      id: app-token
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ steps.repos.outputs.csv }}
+        permission-contents: read
+
+    - name: Configure isolated per-job git credentials
+      if: ${{ inputs.configure-git == 'true' }}
+      shell: bash
+      env:
+        OWNER: ${{ github.repository_owner }}
+        REPOS_CSV: ${{ steps.repos.outputs.csv }}
+        TOKEN: ${{ steps.app-token.outputs.token }}
+      run: |
+        set -euo pipefail
+        umask 077
+        to_posix() { [[ "${RUNNER_OS:-}" == "Windows" ]] && cygpath -u "$1" || printf '%s' "$1"; }
+        to_git() { [[ "${RUNNER_OS:-}" == "Windows" ]] && cygpath -m "$1" || printf '%s' "$1"; }
+
+        base_dir="$(to_posix "$RUNNER_TEMP")/dusk-private-git"
+        mkdir -p "$base_dir"
+        if [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then
+          git_cfg="$(to_posix "$GIT_CONFIG_GLOBAL")"
+          mkdir -p "$(dirname "$git_cfg")"
+        else
+          git_cfg="${base_dir}/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$(to_git "$git_cfg")" >> "$GITHUB_ENV"
+        fi
+        touch "$git_cfg"
+
+        cred_file="$(mktemp "${base_dir}/credentials.XXXXXX")"
+        cred_git="$(to_git "$cred_file")"
+        IFS=',' read -r -a repos <<< "$REPOS_CSV"
+        for repo in "${repos[@]}"; do
+          url="https://github.com/${OWNER}/${repo}"
+          printf 'https://x-access-token:%s@github.com/%s/%s\n' "$TOKEN" "$OWNER" "$repo" >> "$cred_file"
+          printf 'https://x-access-token:%s@github.com/%s/%s.git\n' "$TOKEN" "$OWNER" "$repo" >> "$cred_file"
+          for u in "$url" "${url}.git"; do
+            git config --file "$git_cfg" --replace-all "credential.${u}.useHttpPath" true
+            git config --file "$git_cfg" --replace-all "credential.${u}.helper" ""
+            git config --file "$git_cfg" --add "credential.${u}.helper" "store --file=\"${cred_git}\""
+          done
+          git config --file "$git_cfg" --replace-all "url.${url}.git.insteadOf" "git@github.com:${OWNER}/${repo}.git"
+          git config --file "$git_cfg" --add "url.${url}.git.insteadOf" "ssh://git@github.com/${OWNER}/${repo}.git"
+        done
+        echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
