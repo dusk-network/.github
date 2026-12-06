@@ -1,7 +1,7 @@
 name: Setup Private Git Access
 description: >-
   Mint a short-lived, read-only GitHub App installation token scoped to specific
-  repositories and configure isolated per-job git credentials.
+  repositories and configure isolated per-job HTTPS git credentials.
 
 inputs:
   client-id:
@@ -14,7 +14,7 @@ inputs:
     description: Comma- or newline-separated repository names in the current org (required).
     required: true
   configure-git:
-    description: Configure isolated per-job git credentials and CARGO_NET_GIT_FETCH_WITH_CLI.
+    description: Configure isolated per-job HTTPS git credentials and CARGO_NET_GIT_FETCH_WITH_CLI.
     required: false
     default: 'true'
 
@@ -26,14 +26,20 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Validate repositories
+    - name: Validate inputs
       id: repos
       shell: bash
       env:
         INPUT_REPOS: ${{ inputs.repositories }}
+        INPUT_CONFIGURE_GIT: ${{ inputs.configure-git }}
       run: |
         set -euo pipefail
+        case "$INPUT_CONFIGURE_GIT" in
+          true|false) ;;
+          *) echo "::error::Input 'configure-git' must be 'true' or 'false'" >&2; exit 1 ;;
+        esac
         repos=()
+        seen="|"
         while IFS= read -r item || [[ -n "$item" ]]; do
           item="${item//$'\r'/}"
           item="${item#"${item%%[![:space:]]*}"}"
@@ -43,13 +49,17 @@ runs:
             echo "::error::Invalid repository name '$item'" >&2
             exit 1
           fi
-          repos+=("$item")
+          case "$seen" in
+            *"|${item}|"*) ;;
+            *) seen="${seen}${item}|"; repos+=("$item") ;;
+          esac
         done < <(tr ',' '\n' <<< "$INPUT_REPOS")
         if [[ "${#repos[@]}" -eq 0 ]]; then
           echo "::error::Input 'repositories' must list at least one repository" >&2
           exit 1
         fi
-        echo "csv=$(IFS=','; echo "${repos[*]}")" >> "$GITHUB_OUTPUT"
+        csv="$(IFS=','; printf '%s' "${repos[*]}")"
+        printf 'csv=%s\n' "$csv" >> "$GITHUB_OUTPUT"
 
     - name: Mint scoped read-only GitHub App token
       id: app-token
@@ -71,19 +81,15 @@ runs:
       run: |
         set -euo pipefail
         umask 077
+        [[ "$TOKEN" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Unexpected token format" >&2; exit 1; }
         to_posix() { [[ "${RUNNER_OS:-}" == "Windows" ]] && cygpath -u "$1" || printf '%s' "$1"; }
         to_git() { [[ "${RUNNER_OS:-}" == "Windows" ]] && cygpath -m "$1" || printf '%s' "$1"; }
 
         base_dir="$(to_posix "$RUNNER_TEMP")/dusk-private-git"
         mkdir -p "$base_dir"
-        if [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then
-          git_cfg="$(to_posix "$GIT_CONFIG_GLOBAL")"
-          mkdir -p "$(dirname "$git_cfg")"
-        else
-          git_cfg="${base_dir}/gitconfig"
-          echo "GIT_CONFIG_GLOBAL=$(to_git "$git_cfg")" >> "$GITHUB_ENV"
-        fi
+        git_cfg="${base_dir}/gitconfig"
         touch "$git_cfg"
+        printf 'GIT_CONFIG_GLOBAL=%s\n' "$(to_git "$git_cfg")" >> "$GITHUB_ENV"
 
         cred_file="$(mktemp "${base_dir}/credentials.XXXXXX")"
         cred_git="$(to_git "$cred_file")"
@@ -97,7 +103,5 @@ runs:
             git config --file "$git_cfg" --replace-all "credential.${u}.helper" ""
             git config --file "$git_cfg" --add "credential.${u}.helper" "store --file=\"${cred_git}\""
           done
-          git config --file "$git_cfg" --replace-all "url.${url}.git.insteadOf" "git@github.com:${OWNER}/${repo}.git"
-          git config --file "$git_cfg" --add "url.${url}.git.insteadOf" "ssh://git@github.com/${OWNER}/${repo}.git"
         done
-        echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+        printf 'CARGO_NET_GIT_FETCH_WITH_CLI=true\n' >> "$GITHUB_ENV"
