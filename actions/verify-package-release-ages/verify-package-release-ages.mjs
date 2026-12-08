@@ -38,8 +38,10 @@ const isSafeLocalLinkTarget = (target) => {
   );
 };
 
+const NPMRC_KEY_RE = /^[A-Za-z0-9@._:-]+(?:\[\])?$/;
+
 const isValidPackageName = (name) => {
-  if (typeof name !== "string" || name.length === 0) {
+  if (typeof name !== "string" || name.length === 0 || /\s/.test(name)) {
     return false;
   }
 
@@ -113,7 +115,23 @@ export const parseArguments = (args) => {
   return options;
 };
 
-const parseNpmrcValue = (rawValue) => {
+const hasTrailingLineContinuation = (line) => {
+  let backslashes = 0;
+
+  for (let index = line.length - 1; index >= 0 && line[index] === "\\"; index -= 1) {
+    backslashes += 1;
+  }
+
+  return backslashes % 2 === 1;
+};
+
+const parseNpmrcValue = (rawValue, file, lineNumber) => {
+  if (hasTrailingLineContinuation(rawValue)) {
+    throw new Error(
+      `Unsupported .npmrc line continuation at ${file}:${lineNumber}`,
+    );
+  }
+
   const trimmed = rawValue.trimStart();
 
   if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
@@ -133,18 +151,29 @@ const parseNpmrcValue = (rawValue) => {
         const rest = trimmed.slice(index + 1).trimStart();
 
         if (rest === "" || rest.startsWith("#") || rest.startsWith(";")) {
+          if (result.includes("${")) {
+            throw new Error(
+              `Unsupported .npmrc environment variable expansion at ${file}:${lineNumber}`,
+            );
+          }
+
           return result;
         }
 
-        break;
+        throw new Error(
+          `Unsupported .npmrc trailing content after quoted value at ${file}:${lineNumber}`,
+        );
       }
 
       result += char;
     }
+
+    throw new Error(
+      `Unsupported .npmrc unclosed quoted value at ${file}:${lineNumber}`,
+    );
   }
 
   let result = "";
-  let inQuote = null;
 
   for (let index = 0; index < trimmed.length; index += 1) {
     const char = trimmed[index];
@@ -155,21 +184,6 @@ const parseNpmrcValue = (rawValue) => {
       continue;
     }
 
-    if (inQuote) {
-      if (char === inQuote) {
-        inQuote = null;
-      }
-
-      result += char;
-      continue;
-    }
-
-    if (char === '"' || char === "'") {
-      inQuote = char;
-      result += char;
-      continue;
-    }
-
     if (char === "#" || char === ";") {
       break;
     }
@@ -177,46 +191,86 @@ const parseNpmrcValue = (rawValue) => {
     result += char;
   }
 
-  return result.trim();
+  const value = result.trim();
+
+  if (value.includes("${")) {
+    throw new Error(
+      `Unsupported .npmrc environment variable expansion at ${file}:${lineNumber}`,
+    );
+  }
+
+  return value;
 };
 
 const splitPatterns = (value) =>
   value
     .split(",")
-    .map((pattern) => pattern.trim().replace(/^(['"])(.*)\1$/, "$2").trim())
+    .map((pattern) => pattern.trim())
     .filter(Boolean);
 
-// Reads min-release-age-exclude patterns and registry overrides from .npmrc
-// using npm-compatible INI comment and quoting rules.
+// Reads min-release-age-exclude patterns and registry overrides from .npmrc,
+// failing closed on unsupported INI syntax (sections, quoted/escaped keys,
+// bare keys, env-var interpolation, or line continuations) so verification
+// cannot diverge from npm's own parser.
 export const readNpmrcConfig = async (file) => {
   const text = await fs.readFile(file, "utf8");
   let exemptions = [];
   let defaultRegistry = REGISTRY_ORIGIN;
   const scopedRegistries = new Map();
 
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trimStart();
+  const lines = text.split(/\r?\n/);
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const lineNumber = index + 1;
+    const line = lines[index].trimStart();
 
     if (line === "" || line.startsWith("#") || line.startsWith(";")) {
       continue;
     }
 
+    if (line.startsWith("[")) {
+      throw new Error(
+        `Unsupported .npmrc section header at ${file}:${lineNumber}: ${line}`,
+      );
+    }
+
     const equalsIndex = line.indexOf("=");
 
     if (equalsIndex === -1) {
-      continue;
+      throw new Error(
+        `Unsupported .npmrc syntax without '=' at ${file}:${lineNumber}: ${line}`,
+      );
     }
 
     const key = line.slice(0, equalsIndex).trim();
-    const value = parseNpmrcValue(line.slice(equalsIndex + 1));
+
+    if (!NPMRC_KEY_RE.test(key)) {
+      throw new Error(
+        `Unsupported .npmrc key at ${file}:${lineNumber}: ${key}`,
+      );
+    }
+
+    const value = parseNpmrcValue(
+      line.slice(equalsIndex + 1),
+      file,
+      lineNumber,
+    );
 
     if (key === "min-release-age-exclude[]") {
       exemptions.push(...splitPatterns(value));
     } else if (key === "min-release-age-exclude") {
       exemptions = splitPatterns(value);
-    } else if (key === "registry" && value !== "") {
+    } else if (key === "registry") {
+      if (value === "") {
+        throw new Error(`Empty registry value at ${file}:${lineNumber}`);
+      }
+
       defaultRegistry = value;
-    } else if (/^@[^/:]+:registry$/i.test(key) && value !== "") {
+    } else if (/^@[^/:]+:registry$/i.test(key)) {
+      if (value === "") {
+        throw new Error(`Empty ${key} value at ${file}:${lineNumber}`);
+      }
+
       const scope = key.slice(0, key.indexOf(":")).toLowerCase();
       scopedRegistries.set(scope, value);
     }

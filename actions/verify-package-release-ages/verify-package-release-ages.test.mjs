@@ -172,6 +172,28 @@ describe("readExemptions & readNpmrcConfig & patternToRegExp", () => {
       false,
     );
   });
+
+  it("fails closed on .npmrc INI sections, quoted/escaped keys, env-var expansion, and malformed values", async () => {
+    const invalidConfigs = [
+      ["[unused]\nmin-release-age-exclude[]=fresh\n", /Unsupported \.npmrc section header/],
+      ['"registry"=https://private.example\n', /Unsupported \.npmrc key/],
+      ["'@jsr:registry'=https://evil.example\n", /Unsupported \.npmrc key/],
+      ["reg\\istry=https://evil.example\n", /Unsupported \.npmrc key/],
+      ["registry=${EVIL_REGISTRY}\n", /Unsupported \.npmrc environment variable expansion/],
+      ['min-release-age-exclude[]="unclosed\n', /Unsupported \.npmrc unclosed quoted value/],
+      ['min-release-age-exclude[]="a" trailing\n', /Unsupported \.npmrc trailing content/],
+      ["bare-flag-without-equals\n", /Unsupported \.npmrc syntax without '='/],
+      ["min-release-age-exclude[]=foo\\\n", /Unsupported \.npmrc line continuation/],
+    ];
+
+    for (const [npmrc, pattern] of invalidConfigs) {
+      const dir = await makeFixtureDir({ npmrc });
+      await assert.rejects(
+        () => readNpmrcConfig(path.join(dir, ".npmrc")),
+        pattern,
+      );
+    }
+  });
 });
 
 describe("registryPackageFromResolvedUrl & collectRegistryPackages", () => {
