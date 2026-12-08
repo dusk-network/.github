@@ -3,7 +3,10 @@
 Verifies that every npm (`registry.npmjs.org`) and JSR (`npm.jsr.io`) package in
 a lockfile was published at least `days` ago before `npm ci` runs.
 
-- Rejects non-registry dependency URLs and entries without exact versions.
+- Rejects non-registry dependency URLs, non-SemVer versions, and tarballs whose
+  filename or package name does not match the declared version.
+- Supports npm workspaces (skips local link targets while verifying their nested
+  dependencies) and unresolved package aliases (`entry.name`).
 - Honors `min-release-age-exclude` patterns from `.npmrc`.
 - Enforces time-bounded emergency exceptions (`.npm-release-age-exceptions.json`)
   and fails on expired, duplicate, invalid, or unused exceptions.

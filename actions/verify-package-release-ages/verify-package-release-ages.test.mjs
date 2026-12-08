@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   collectRegistryPackages,
+  isExactSemVer,
   JSR_ORIGIN,
   parseArguments,
   patternToRegExp,
@@ -275,6 +276,184 @@ describe("registryPackageFromResolvedUrl & collectRegistryPackages", () => {
     assert.deepEqual([...record.tarballs], [
       "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
     ]);
+  });
+
+  it("rejects non-SemVer versions such as 'created' or ranges", () => {
+    assert.equal(isExactSemVer("1.2.3"), true);
+    assert.equal(isExactSemVer("1.2.3-rc.0"), true);
+    assert.equal(isExactSemVer("created"), false);
+    assert.equal(isExactSemVer("modified"), false);
+    assert.equal(isExactSemVer("^1.2.3"), false);
+
+    for (const badVersion of ["created", "modified", "^1.0.0", "latest"]) {
+      assert.throws(
+        () =>
+          collectRegistryPackages(
+            {
+              packages: {
+                "": {},
+                "node_modules/foo": {
+                  resolved: "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+                  version: badVersion,
+                },
+              },
+            },
+            [],
+          ),
+        /Lockfile entry has no exact version: node_modules\/foo/,
+      );
+    }
+  });
+
+  it("rejects tarballs that do not match the declared version or package name (npm and JSR)", () => {
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/foo": {
+                resolved: "https://registry.npmjs.org/foo/-/foo-2.0.0.tgz",
+                version: "1.0.0",
+              },
+            },
+          },
+          [],
+        ),
+      /Resolved tarball does not match declared version foo@1\.0\.0/,
+    );
+
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/@dusk/w3sper": {
+                resolved:
+                  "https://npm.jsr.io/~/11/@jsr/dusk__w3sper/2.0.0.tgz",
+                version: "1.0.0",
+              },
+            },
+          },
+          [],
+        ),
+      /Resolved tarball does not match declared version @jsr\/dusk__w3sper@1\.0\.0/,
+    );
+
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/alias": {
+                name: "other-pkg",
+                resolved: "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+                version: "1.0.0",
+              },
+            },
+          },
+          [],
+        ),
+      /Declared package name other-pkg does not match resolved package foo/,
+    );
+  });
+
+  it("skips local workspace link targets while still verifying their nested dependencies and blocking bypass links", () => {
+    const { entryCount, packages } = collectRegistryPackages(
+      {
+        packages: {
+          "": { name: "monorepo", workspaces: ["packages/*"] },
+          "node_modules/@org/ui": { link: true, resolved: "packages/ui" },
+          "packages/ui": { name: "@org/ui", version: "0.1.0" },
+          "packages/ui/node_modules/lodash": {
+            resolved:
+              "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+            version: "4.17.21",
+          },
+        },
+      },
+      [],
+    );
+
+    assert.equal(entryCount, 1);
+    assert.equal(packages.size, 1);
+    assert.ok(packages.has(`${REGISTRY_ORIGIN}\0lodash`));
+
+    // A spoofed link pointing into node_modules/ must not skip real dependencies.
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/bypass": {
+                link: true,
+                resolved: "node_modules/evil",
+              },
+              "node_modules/evil": { version: "1.0.0" },
+            },
+          },
+          [],
+        ),
+      /Unsupported link target/,
+    );
+
+    // A workspace target entry that carries a resolved URL or integrity must not be skipped.
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/@org/ui": { link: true, resolved: "packages/ui" },
+              "packages/ui": {
+                integrity: "sha512-fake",
+                version: "1.0.0",
+              },
+            },
+          },
+          [],
+        ),
+      /Cannot derive a package name from lockfile path: packages\/ui/,
+    );
+  });
+
+  it("uses entry.name for unresolved aliases and rejects invalid declared names", () => {
+    const { entryCount, packages } = collectRegistryPackages(
+      {
+        packages: {
+          "": {},
+          "node_modules/string-width-cjs": {
+            name: "string-width",
+            version: "4.2.3",
+          },
+        },
+      },
+      [],
+    );
+
+    assert.equal(entryCount, 1);
+    assert.ok(packages.has(`${REGISTRY_ORIGIN}\0string-width`));
+    assert.equal(packages.has(`${REGISTRY_ORIGIN}\0string-width-cjs`), false);
+
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/bad-alias": {
+                name: "../escape",
+                version: "1.0.0",
+              },
+            },
+          },
+          [],
+        ),
+      /Invalid declared package name/,
+    );
   });
 });
 

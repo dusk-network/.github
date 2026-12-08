@@ -8,6 +8,36 @@ export const REGISTRY_ORIGIN = "https://registry.npmjs.org";
 export const JSR_ORIGIN = "https://npm.jsr.io";
 export const DEFAULT_CONCURRENCY = 16;
 
+const EXACT_SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+export const isExactSemVer = (version) =>
+  typeof version === "string" && EXACT_SEMVER_RE.test(version);
+
+const isSafeLocalLinkTarget = (target) => {
+  if (typeof target !== "string" || target.length === 0) {
+    return false;
+  }
+
+  if (
+    target.startsWith("/") ||
+    target.includes("\\") ||
+    target.includes("://")
+  ) {
+    return false;
+  }
+
+  const segments = target.split("/");
+
+  return segments.every(
+    (segment) =>
+      segment.length > 0 &&
+      segment !== "." &&
+      segment !== ".." &&
+      segment !== "node_modules",
+  );
+};
+
 const isValidPackageName = (name) => {
   if (typeof name !== "string" || name.length === 0) {
     return false;
@@ -136,8 +166,13 @@ export const packageNameFromPath = (packagePath) => {
 
 // The registry a lockfile entry comes from, and its name there (an alias's
 // real name): https://npm.jsr.io/~/11/@jsr/dusk__w3sper/1.6.0.tgz is
-// @jsr/dusk__w3sper on JSR.
-export const registryPackageFromResolvedUrl = (resolved, packagePath) => {
+// @jsr/dusk__w3sper on JSR. When expectedVersion is supplied, the resolved
+// tarball filename must match that exact version.
+export const registryPackageFromResolvedUrl = (
+  resolved,
+  packagePath,
+  expectedVersion,
+) => {
   let url;
 
   try {
@@ -156,13 +191,13 @@ export const registryPackageFromResolvedUrl = (resolved, packagePath) => {
 
   if (url.origin === REGISTRY_ORIGIN) {
     const separatorIndex = url.pathname.indexOf("/-/");
-    const tarballPart =
+    const rawTarball =
       separatorIndex === -1 ? "" : url.pathname.slice(separatorIndex + 3);
 
     if (
       separatorIndex <= 1 ||
-      tarballPart.length === 0 ||
-      tarballPart.includes("/")
+      rawTarball.length === 0 ||
+      rawTarball.includes("/")
     ) {
       throw new Error(
         `Unsupported resolved source for ${packagePath}: ${resolved}`,
@@ -171,48 +206,71 @@ export const registryPackageFromResolvedUrl = (resolved, packagePath) => {
 
     const rawName = url.pathname.slice(1, separatorIndex);
     let name;
+    let tarball;
 
     try {
       name = decodeURIComponent(rawName);
+      tarball = decodeURIComponent(rawTarball);
     } catch {
       throw new Error(
         `Unsupported resolved source for ${packagePath}: ${resolved}`,
       );
     }
 
-    if (!isValidPackageName(name)) {
+    if (!isValidPackageName(name) || tarball.includes("/")) {
       throw new Error(
         `Unsupported resolved source for ${packagePath}: ${resolved}`,
       );
+    }
+
+    if (expectedVersion !== undefined) {
+      const baseName = name.startsWith("@")
+        ? name.slice(name.indexOf("/") + 1)
+        : name;
+      const expectedTarball = `${baseName}-${expectedVersion}.tgz`;
+
+      if (tarball !== expectedTarball) {
+        throw new Error(
+          `Resolved tarball does not match declared version ${name}@${expectedVersion} in ${packagePath}: ${resolved}`,
+        );
+      }
     }
 
     return { name, origin: url.origin };
   }
 
   if (url.origin === JSR_ORIGIN) {
-    const rawJsrName = url.pathname.match(
-      /^\/~\/\d+\/(@jsr(?:\/|%2[fF])[^/]+)\/[^/]+$/,
-    )?.[1];
+    const match = url.pathname.match(
+      /^\/~\/\d+\/(@jsr(?:\/|%2[fF])[^/]+)\/([^/]+)$/,
+    );
 
-    if (!rawJsrName) {
+    if (!match) {
       throw new Error(
         `Unsupported resolved source for ${packagePath}: ${resolved}`,
       );
     }
 
     let name;
+    let tarball;
 
     try {
-      name = decodeURIComponent(rawJsrName);
+      name = decodeURIComponent(match[1]);
+      tarball = decodeURIComponent(match[2]);
     } catch {
       throw new Error(
         `Unsupported resolved source for ${packagePath}: ${resolved}`,
       );
     }
 
-    if (!isValidPackageName(name)) {
+    if (!isValidPackageName(name) || tarball.includes("/")) {
       throw new Error(
         `Unsupported resolved source for ${packagePath}: ${resolved}`,
+      );
+    }
+
+    if (expectedVersion !== undefined && tarball !== `${expectedVersion}.tgz`) {
+      throw new Error(
+        `Resolved tarball does not match declared version ${name}@${expectedVersion} in ${packagePath}: ${resolved}`,
       );
     }
 
@@ -233,6 +291,34 @@ export const collectRegistryPackages = (lockfile, exemptions) => {
     throw new Error("Lockfile does not contain a packages map");
   }
 
+  // Collect local workspace/symlink targets referenced by link entries so the
+  // target directory entries themselves are skipped while their nested
+  // node_modules/ dependencies are still verified.
+  const localLinkTargets = new Set();
+
+  for (const [packagePath, entry] of Object.entries(lockfile.packages)) {
+    if (
+      packagePath === "" ||
+      !entry ||
+      typeof entry !== "object" ||
+      !entry.link
+    ) {
+      continue;
+    }
+
+    if (entry.resolved === undefined || entry.resolved === "" || entry.resolved === ".") {
+      continue;
+    }
+
+    if (!isSafeLocalLinkTarget(entry.resolved)) {
+      throw new Error(
+        `Unsupported link target for ${packagePath}: ${entry.resolved}`,
+      );
+    }
+
+    localLinkTargets.add(entry.resolved);
+  }
+
   const packages = new Map();
   let entryCount = 0;
   let exemptCount = 0;
@@ -250,13 +336,46 @@ export const collectRegistryPackages = (lockfile, exemptions) => {
       continue;
     }
 
-    if (!entry.version || typeof entry.version !== "string") {
+    if (
+      localLinkTargets.has(packagePath) &&
+      !entry.resolved &&
+      !entry.integrity
+    ) {
+      continue;
+    }
+
+    if (!isExactSemVer(entry.version)) {
       throw new Error(`Lockfile entry has no exact version: ${packagePath}`);
     }
 
-    const { name, origin } = entry.resolved
-      ? registryPackageFromResolvedUrl(entry.resolved, packagePath)
-      : { name: packageNameFromPath(packagePath), origin: REGISTRY_ORIGIN };
+    let name;
+    let origin;
+
+    if (entry.resolved) {
+      ({ name, origin } = registryPackageFromResolvedUrl(
+        entry.resolved,
+        packagePath,
+        entry.version,
+      ));
+
+      if (entry.name !== undefined && entry.name !== name) {
+        throw new Error(
+          `Declared package name ${entry.name} does not match resolved package ${name} in ${packagePath}`,
+        );
+      }
+    } else if (entry.name !== undefined) {
+      if (!isValidPackageName(entry.name)) {
+        throw new Error(
+          `Invalid declared package name in ${packagePath}: ${entry.name}`,
+        );
+      }
+
+      name = entry.name;
+      origin = REGISTRY_ORIGIN;
+    } else {
+      name = packageNameFromPath(packagePath);
+      origin = REGISTRY_ORIGIN;
+    }
 
     if (exemptions.some((pattern) => pattern.test(name))) {
       exemptCount += 1;
@@ -509,7 +628,12 @@ export const verifyReleaseAges = async ({
       }
 
       for (const version of versions.keys()) {
-        const published = metadata.time?.[version];
+        const published =
+          metadata?.time &&
+          typeof metadata.time === "object" &&
+          Object.hasOwn(metadata.time, version)
+            ? metadata.time[version]
+            : undefined;
         const publishedAt = Date.parse(published);
 
         if (!published || !Number.isFinite(publishedAt)) {
