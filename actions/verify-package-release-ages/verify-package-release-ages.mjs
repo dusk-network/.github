@@ -230,22 +230,13 @@ export const readNpmrcConfig = async (file) => {
 export const readExemptions = async (file) =>
   (await readNpmrcConfig(file)).exemptions;
 
-const resolveConfiguredRegistry = (name, packagePath, registries) => {
-  const scope = name.startsWith("@")
-    ? name.slice(0, name.indexOf("/")).toLowerCase()
-    : null;
-  const raw =
-    (scope ? registries.scopedRegistries.get(scope) : undefined) ??
-    registries.defaultRegistry;
-
+const validateRegistryOrigin = (raw, context) => {
   let url;
 
   try {
     url = new URL(raw);
   } catch {
-    throw new Error(
-      `Unsupported configured registry for ${packagePath}: ${raw}`,
-    );
+    throw new Error(`Unsupported configured registry for ${context}: ${raw}`);
   }
 
   if (
@@ -255,16 +246,25 @@ const resolveConfiguredRegistry = (name, packagePath, registries) => {
     url.hash ||
     (url.pathname !== "" && url.pathname !== "/")
   ) {
-    throw new Error(
-      `Unsupported configured registry for ${packagePath}: ${raw}`,
-    );
+    throw new Error(`Unsupported configured registry for ${context}: ${raw}`);
   }
 
   if (url.origin !== REGISTRY_ORIGIN && url.origin !== JSR_ORIGIN) {
-    throw new Error(`Non-registry dependency in ${packagePath}: ${raw}`);
+    throw new Error(`Non-registry dependency in ${context}: ${raw}`);
   }
 
   return url.origin;
+};
+
+const resolveConfiguredRegistry = (name, packagePath, registries) => {
+  const scope = name.startsWith("@")
+    ? name.slice(0, name.indexOf("/")).toLowerCase()
+    : null;
+  const raw =
+    (scope ? registries.scopedRegistries.get(scope) : undefined) ??
+    registries.defaultRegistry;
+
+  return validateRegistryOrigin(raw, packagePath);
 };
 
 // A pattern as npm matches it against a package name, "*" standing for any
@@ -463,6 +463,12 @@ export const collectRegistryPackages = (
     localLinkTargets.add(entry.resolved);
   }
 
+  validateRegistryOrigin(registries.defaultRegistry, ".npmrc registry");
+
+  for (const [scope, registry] of registries.scopedRegistries) {
+    validateRegistryOrigin(registry, `.npmrc ${scope}:registry`);
+  }
+
   const packages = new Map();
   let entryCount = 0;
   let exemptCount = 0;
@@ -505,6 +511,18 @@ export const collectRegistryPackages = (
       if (entry.name !== undefined && entry.name !== name) {
         throw new Error(
           `Declared package name ${entry.name} does not match resolved package ${name} in ${packagePath}`,
+        );
+      }
+
+      const configuredOrigin = resolveConfiguredRegistry(
+        name,
+        packagePath,
+        registries,
+      );
+
+      if (configuredOrigin !== origin) {
+        throw new Error(
+          `Resolved registry ${origin} does not match configured registry ${configuredOrigin} for ${name} in ${packagePath}`,
         );
       }
     } else if (entry.name !== undefined) {

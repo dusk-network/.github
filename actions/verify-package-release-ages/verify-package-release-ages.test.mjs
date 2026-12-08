@@ -511,6 +511,52 @@ describe("registryPackageFromResolvedUrl & collectRegistryPackages", () => {
         ),
       /Non-registry dependency/,
     );
+
+    // Resolved npm entries must also fail closed when .npmrc redirects installs
+    // to another registry (e.g. npm's default replace-registry-host=npmjs).
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/lodash": {
+                resolved:
+                  "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+                version: "4.17.21",
+              },
+            },
+          },
+          [],
+          {
+            defaultRegistry: "https://private.example",
+            scopedRegistries: new Map(),
+          },
+        ),
+      /Non-registry dependency/,
+    );
+
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/@jsr/dusk__w3sper": {
+                resolved:
+                  "https://registry.npmjs.org/@jsr/dusk__w3sper/-/dusk__w3sper-1.0.0.tgz",
+                version: "1.0.0",
+              },
+            },
+          },
+          [],
+          {
+            defaultRegistry: REGISTRY_ORIGIN,
+            scopedRegistries: new Map([["@jsr", JSR_ORIGIN]]),
+          },
+        ),
+      /Resolved registry https:\/\/registry\.npmjs\.org does not match configured registry https:\/\/npm\.jsr\.io/,
+    );
   });
 });
 
@@ -590,7 +636,10 @@ describe("run (end-to-end verification)", () => {
           },
         },
       },
-      npmrc: "min-release-age-exclude[]=@dusk-network/*\n",
+      npmrc: [
+        "min-release-age-exclude[]=@dusk-network/*",
+        "@jsr:registry=https://npm.jsr.io",
+      ].join("\n"),
     });
 
     const fetched = [];
