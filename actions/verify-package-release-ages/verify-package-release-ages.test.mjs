@@ -14,6 +14,7 @@ import {
   patternToRegExp,
   readExceptions,
   readExemptions,
+  readNpmrcConfig,
   REGISTRY_ORIGIN,
   registryPackageFromResolvedUrl,
   run,
@@ -129,34 +130,47 @@ describe("parseArguments", () => {
   });
 });
 
-describe("readExemptions & patternToRegExp", () => {
-  it("extracts array, scalar, comma-separated, and quoted exclusions from .npmrc", async () => {
+describe("readExemptions & readNpmrcConfig & patternToRegExp", () => {
+  it("extracts array, scalar, comma-separated, and quoted exclusions while stripping inline comments", async () => {
     const dir = await makeFixtureDir({
       npmrc: [
         "# comment",
+        "; semicolon comment",
         "min-release-age=0.5",
-        "min-release-age-exclude[]=@dusk-network/*",
-        "min-release-age-exclude[]=@jsr/dusk__*, '@duskit/*'",
-        'min-release-age-exclude = "exact-pkg"',
+        'min-release-age-exclude = "overridden-pkg"',
+        'min-release-age-exclude = "exact-pkg" # trailing comment, evil-pkg',
+        "min-release-age-exclude[]=@dusk-network/* # examples, lodash",
+        "min-release-age-exclude[]=@jsr/dusk__*, @duskit/* ; another comment, react",
+        "@jsr:registry=https://npm.jsr.io # inline comment",
       ].join("\n"),
     });
 
-    const patterns = await readExemptions(path.join(dir, ".npmrc"));
-    assert.deepEqual(patterns, [
+    const config = await readNpmrcConfig(path.join(dir, ".npmrc"));
+    assert.deepEqual(config.exemptions, [
+      "exact-pkg",
       "@dusk-network/*",
       "@jsr/dusk__*",
       "@duskit/*",
-      "exact-pkg",
     ]);
+    assert.equal(config.defaultRegistry, REGISTRY_ORIGIN);
+    assert.equal(config.scopedRegistries.get("@jsr"), JSR_ORIGIN);
+    assert.deepEqual(
+      await readExemptions(path.join(dir, ".npmrc")),
+      config.exemptions,
+    );
 
-    const regexes = patterns.map(patternToRegExp);
-    assert.equal(regexes[0].test("@dusk-network/app-core"), true);
-    assert.equal(regexes[0].test("@dusk-network/a/b"), false);
-    assert.equal(regexes[0].test("evil@dusk-network/app-core"), false);
-    assert.equal(regexes[1].test("@jsr/dusk__w3sper"), true);
-    assert.equal(regexes[1].test("@jsr/other__w3sper"), false);
-    assert.equal(regexes[3].test("exact-pkg"), true);
-    assert.equal(regexes[3].test("exact-pkg-extra"), false);
+    const regexes = config.exemptions.map(patternToRegExp);
+    assert.equal(regexes[0].test("exact-pkg"), true);
+    assert.equal(regexes[0].test("exact-pkg-extra"), false);
+    assert.equal(regexes[1].test("@dusk-network/app-core"), true);
+    assert.equal(regexes[1].test("@dusk-network/a/b"), false);
+    assert.equal(regexes[1].test("evil@dusk-network/app-core"), false);
+    assert.equal(regexes[2].test("@jsr/dusk__w3sper"), true);
+    assert.equal(regexes[2].test("@jsr/other__w3sper"), false);
+    assert.equal(
+      regexes.some((re) => re.test("lodash") || re.test("react") || re.test("evil-pkg")),
+      false,
+    );
   });
 });
 
@@ -453,6 +467,49 @@ describe("registryPackageFromResolvedUrl & collectRegistryPackages", () => {
           [],
         ),
       /Invalid declared package name/,
+    );
+  });
+
+  it("uses configured .npmrc scoped/default registries for unresolved entries and rejects untrusted ones", () => {
+    const { packages } = collectRegistryPackages(
+      {
+        packages: {
+          "": {},
+          "node_modules/@dusk/w3sper": {
+            name: "@jsr/dusk__w3sper",
+            version: "1.7.0-rc.0",
+          },
+        },
+      },
+      [],
+      {
+        defaultRegistry: REGISTRY_ORIGIN,
+        scopedRegistries: new Map([["@jsr", JSR_ORIGIN]]),
+      },
+    );
+
+    assert.equal(packages.size, 1);
+    assert.ok(packages.has(`${JSR_ORIGIN}\0@jsr/dusk__w3sper`));
+    assert.equal(packages.has(`${REGISTRY_ORIGIN}\0@jsr/dusk__w3sper`), false);
+
+    assert.throws(
+      () =>
+        collectRegistryPackages(
+          {
+            packages: {
+              "": {},
+              "node_modules/@private/pkg": {
+                version: "1.0.0",
+              },
+            },
+          },
+          [],
+          {
+            defaultRegistry: REGISTRY_ORIGIN,
+            scopedRegistries: new Map([["@private", "https://evil.example"]]),
+          },
+        ),
+      /Non-registry dependency/,
     );
   });
 });

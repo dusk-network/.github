@@ -113,21 +113,158 @@ export const parseArguments = (args) => {
   return options;
 };
 
-// The packages .npmrc exempts from npm's own floor (min-release-age-exclude):
-// ours, which we publish and take the same day. They are exempt here too.
-export const readExemptions = async (file) => {
-  const text = await fs.readFile(file, "utf8");
+const parseNpmrcValue = (rawValue) => {
+  const trimmed = rawValue.trimStart();
 
-  return text
-    .split(/\r?\n/)
-    .map(
-      (line) =>
-        line.match(/^\s*min-release-age-exclude(?:\[\])?\s*=\s*(.+?)\s*$/)?.[1],
-    )
-    .filter(Boolean)
-    .flatMap((value) => value.split(","))
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const quote = trimmed[0];
+    let result = "";
+
+    for (let index = 1; index < trimmed.length; index += 1) {
+      const char = trimmed[index];
+
+      if (char === "\\" && index + 1 < trimmed.length) {
+        index += 1;
+        result += trimmed[index];
+        continue;
+      }
+
+      if (char === quote) {
+        const rest = trimmed.slice(index + 1).trimStart();
+
+        if (rest === "" || rest.startsWith("#") || rest.startsWith(";")) {
+          return result;
+        }
+
+        break;
+      }
+
+      result += char;
+    }
+  }
+
+  let result = "";
+  let inQuote = null;
+
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const char = trimmed[index];
+
+    if (char === "\\" && index + 1 < trimmed.length) {
+      index += 1;
+      result += trimmed[index];
+      continue;
+    }
+
+    if (inQuote) {
+      if (char === inQuote) {
+        inQuote = null;
+      }
+
+      result += char;
+      continue;
+    }
+
+    if (char === '"' || char === "'") {
+      inQuote = char;
+      result += char;
+      continue;
+    }
+
+    if (char === "#" || char === ";") {
+      break;
+    }
+
+    result += char;
+  }
+
+  return result.trim();
+};
+
+const splitPatterns = (value) =>
+  value
+    .split(",")
     .map((pattern) => pattern.trim().replace(/^(['"])(.*)\1$/, "$2").trim())
     .filter(Boolean);
+
+// Reads min-release-age-exclude patterns and registry overrides from .npmrc
+// using npm-compatible INI comment and quoting rules.
+export const readNpmrcConfig = async (file) => {
+  const text = await fs.readFile(file, "utf8");
+  let exemptions = [];
+  let defaultRegistry = REGISTRY_ORIGIN;
+  const scopedRegistries = new Map();
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trimStart();
+
+    if (line === "" || line.startsWith("#") || line.startsWith(";")) {
+      continue;
+    }
+
+    const equalsIndex = line.indexOf("=");
+
+    if (equalsIndex === -1) {
+      continue;
+    }
+
+    const key = line.slice(0, equalsIndex).trim();
+    const value = parseNpmrcValue(line.slice(equalsIndex + 1));
+
+    if (key === "min-release-age-exclude[]") {
+      exemptions.push(...splitPatterns(value));
+    } else if (key === "min-release-age-exclude") {
+      exemptions = splitPatterns(value);
+    } else if (key === "registry" && value !== "") {
+      defaultRegistry = value;
+    } else if (/^@[^/:]+:registry$/i.test(key) && value !== "") {
+      const scope = key.slice(0, key.indexOf(":")).toLowerCase();
+      scopedRegistries.set(scope, value);
+    }
+  }
+
+  return { defaultRegistry, exemptions, scopedRegistries };
+};
+
+// The packages .npmrc exempts from npm's own floor (min-release-age-exclude):
+// ours, which we publish and take the same day. They are exempt here too.
+export const readExemptions = async (file) =>
+  (await readNpmrcConfig(file)).exemptions;
+
+const resolveConfiguredRegistry = (name, packagePath, registries) => {
+  const scope = name.startsWith("@")
+    ? name.slice(0, name.indexOf("/")).toLowerCase()
+    : null;
+  const raw =
+    (scope ? registries.scopedRegistries.get(scope) : undefined) ??
+    registries.defaultRegistry;
+
+  let url;
+
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(
+      `Unsupported configured registry for ${packagePath}: ${raw}`,
+    );
+  }
+
+  if (
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    (url.pathname !== "" && url.pathname !== "/")
+  ) {
+    throw new Error(
+      `Unsupported configured registry for ${packagePath}: ${raw}`,
+    );
+  }
+
+  if (url.origin !== REGISTRY_ORIGIN && url.origin !== JSR_ORIGIN) {
+    throw new Error(`Non-registry dependency in ${packagePath}: ${raw}`);
+  }
+
+  return url.origin;
 };
 
 // A pattern as npm matches it against a package name, "*" standing for any
@@ -280,7 +417,14 @@ export const registryPackageFromResolvedUrl = (
   throw new Error(`Non-registry dependency in ${packagePath}: ${resolved}`);
 };
 
-export const collectRegistryPackages = (lockfile, exemptions) => {
+export const collectRegistryPackages = (
+  lockfile,
+  exemptions,
+  registries = {
+    defaultRegistry: REGISTRY_ORIGIN,
+    scopedRegistries: new Map(),
+  },
+) => {
   if (
     !lockfile ||
     typeof lockfile !== "object" ||
@@ -371,10 +515,10 @@ export const collectRegistryPackages = (lockfile, exemptions) => {
       }
 
       name = entry.name;
-      origin = REGISTRY_ORIGIN;
+      origin = resolveConfiguredRegistry(name, packagePath, registries);
     } else {
       name = packageNameFromPath(packagePath);
-      origin = REGISTRY_ORIGIN;
+      origin = resolveConfiguredRegistry(name, packagePath, registries);
     }
 
     if (exemptions.some((pattern) => pattern.test(name))) {
@@ -683,10 +827,12 @@ export const run = async (
   const cutoff = now - options.days * DAY_MS;
   const lockfile = JSON.parse(await fs.readFile(options.lockfile, "utf8"));
   const exceptions = await readExceptions(options.exceptions, now);
-  const exemptions = await readExemptions(options.npmrc);
+  const { defaultRegistry, exemptions, scopedRegistries } =
+    await readNpmrcConfig(options.npmrc);
   const { entryCount, exemptCount, packages } = collectRegistryPackages(
     lockfile,
     exemptions.map(patternToRegExp),
+    { defaultRegistry, scopedRegistries },
   );
   const { datedByTarball, failures } = await verifyReleaseAges({
     concurrency: options.concurrency,
