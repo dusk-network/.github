@@ -38,7 +38,7 @@ const isSafeLocalLinkTarget = (target) => {
   );
 };
 
-const NPMRC_KEY_RE = /^[A-Za-z0-9@._:-]+(?:\[\])?$/;
+const NPMRC_KEY_RE = /^(?:@[A-Za-z0-9._-]+:)?[A-Za-z0-9_-]+(?:\[\])?$/;
 
 const isValidPackageName = (name) => {
   if (typeof name !== "string" || name.length === 0 || /\s/.test(name)) {
@@ -115,83 +115,17 @@ export const parseArguments = (args) => {
   return options;
 };
 
-const hasTrailingLineContinuation = (line) => {
-  let backslashes = 0;
-
-  for (let index = line.length - 1; index >= 0 && line[index] === "\\"; index -= 1) {
-    backslashes += 1;
-  }
-
-  return backslashes % 2 === 1;
-};
-
 const parseNpmrcValue = (rawValue, file, lineNumber) => {
-  if (hasTrailingLineContinuation(rawValue)) {
+  const commentIndex = rawValue.search(/[#;]/);
+  const withoutComment =
+    commentIndex === -1 ? rawValue : rawValue.slice(0, commentIndex);
+  const value = withoutComment.trim();
+
+  if (/[\\"']/.test(value)) {
     throw new Error(
-      `Unsupported .npmrc line continuation at ${file}:${lineNumber}`,
+      `Unsupported .npmrc quotes or escapes at ${file}:${lineNumber}`,
     );
   }
-
-  const trimmed = rawValue.trimStart();
-
-  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
-    const quote = trimmed[0];
-    let result = "";
-
-    for (let index = 1; index < trimmed.length; index += 1) {
-      const char = trimmed[index];
-
-      if (char === "\\" && index + 1 < trimmed.length) {
-        index += 1;
-        result += trimmed[index];
-        continue;
-      }
-
-      if (char === quote) {
-        const rest = trimmed.slice(index + 1).trimStart();
-
-        if (rest === "" || rest.startsWith("#") || rest.startsWith(";")) {
-          if (result.includes("${")) {
-            throw new Error(
-              `Unsupported .npmrc environment variable expansion at ${file}:${lineNumber}`,
-            );
-          }
-
-          return result;
-        }
-
-        throw new Error(
-          `Unsupported .npmrc trailing content after quoted value at ${file}:${lineNumber}`,
-        );
-      }
-
-      result += char;
-    }
-
-    throw new Error(
-      `Unsupported .npmrc unclosed quoted value at ${file}:${lineNumber}`,
-    );
-  }
-
-  let result = "";
-
-  for (let index = 0; index < trimmed.length; index += 1) {
-    const char = trimmed[index];
-
-    if (char === "\\" && index + 1 < trimmed.length) {
-      index += 1;
-      result += trimmed[index];
-      continue;
-    }
-
-    if (char === "#" || char === ";") {
-      break;
-    }
-
-    result += char;
-  }
-
-  const value = result.trim();
 
   if (value.includes("${")) {
     throw new Error(
@@ -209,9 +143,9 @@ const splitPatterns = (value) =>
     .filter(Boolean);
 
 // Reads min-release-age-exclude patterns and registry overrides from .npmrc,
-// failing closed on unsupported INI syntax (sections, quoted/escaped keys,
-// bare keys, env-var interpolation, or line continuations) so verification
-// cannot diverge from npm's own parser.
+// failing closed on unsupported INI syntax (sections, quoted/escaped keys or
+// values, bare keys, env-var interpolation, or line continuations) so
+// verification cannot diverge from npm's own parser.
 export const readNpmrcConfig = async (file) => {
   const text = await fs.readFile(file, "utf8");
   let exemptions = [];

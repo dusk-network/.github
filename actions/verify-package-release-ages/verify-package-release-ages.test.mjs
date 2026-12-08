@@ -131,14 +131,14 @@ describe("parseArguments", () => {
 });
 
 describe("readExemptions & readNpmrcConfig & patternToRegExp", () => {
-  it("extracts array, scalar, comma-separated, and quoted exclusions while stripping inline comments", async () => {
+  it("extracts array, scalar, and comma-separated exclusions while stripping inline comments", async () => {
     const dir = await makeFixtureDir({
       npmrc: [
         "# comment",
         "; semicolon comment",
         "min-release-age=0.5",
-        'min-release-age-exclude = "overridden-pkg"',
-        'min-release-age-exclude = "exact-pkg" # trailing comment, evil-pkg',
+        "min-release-age-exclude = overridden-pkg",
+        "min-release-age-exclude = exact-pkg # trailing comment, evil-pkg",
         "min-release-age-exclude[]=@dusk-network/* # examples, lodash",
         "min-release-age-exclude[]=@jsr/dusk__*, @duskit/* ; another comment, react",
         "@jsr:registry=https://npm.jsr.io # inline comment",
@@ -173,17 +173,19 @@ describe("readExemptions & readNpmrcConfig & patternToRegExp", () => {
     );
   });
 
-  it("fails closed on .npmrc INI sections, quoted/escaped keys, env-var expansion, and malformed values", async () => {
+  it("fails closed on .npmrc INI sections, quoted/escaped keys or values, env-var expansion, and bare lines", async () => {
     const invalidConfigs = [
       ["[unused]\nmin-release-age-exclude[]=fresh\n", /Unsupported \.npmrc section header/],
       ['"registry"=https://private.example\n', /Unsupported \.npmrc key/],
       ["'@jsr:registry'=https://evil.example\n", /Unsupported \.npmrc key/],
       ["reg\\istry=https://evil.example\n", /Unsupported \.npmrc key/],
       ["registry=${EVIL_REGISTRY}\n", /Unsupported \.npmrc environment variable expansion/],
-      ['min-release-age-exclude[]="unclosed\n', /Unsupported \.npmrc unclosed quoted value/],
-      ['min-release-age-exclude[]="a" trailing\n', /Unsupported \.npmrc trailing content/],
+      ['min-release-age-exclude[]="f\\resh"\n', /Unsupported \.npmrc quotes or escapes/],
+      ["min-release-age-exclude[]='fresh'\n", /Unsupported \.npmrc quotes or escapes/],
+      ["registry=https://regi\\stry.npmjs.org\n", /Unsupported \.npmrc quotes or escapes/],
+      ["min-release-age-exclude[]=fres\\*\n", /Unsupported \.npmrc quotes or escapes/],
       ["bare-flag-without-equals\n", /Unsupported \.npmrc syntax without '='/],
-      ["min-release-age-exclude[]=foo\\\n", /Unsupported \.npmrc line continuation/],
+      ["min-release-age-exclude[]=foo\\\n", /Unsupported \.npmrc quotes or escapes/],
     ];
 
     for (const [npmrc, pattern] of invalidConfigs) {
