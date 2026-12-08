@@ -266,19 +266,25 @@ export const patternToRegExp = (pattern) =>
   );
 
 export const packageNameFromPath = (packagePath) => {
-  const marker = "node_modules/";
-  const markerIndex = packagePath.lastIndexOf(marker);
+  const segments = packagePath.split("/");
+  const markerIndex = segments.lastIndexOf("node_modules");
 
-  if (markerIndex === -1) {
+  if (markerIndex === -1 || markerIndex === segments.length - 1) {
     throw new Error(
       `Cannot derive a package name from lockfile path: ${packagePath}`,
     );
   }
 
-  const pathParts = packagePath.slice(markerIndex + marker.length).split("/");
-  const name = pathParts[0].startsWith("@")
-    ? pathParts.slice(0, 2).join("/")
-    : pathParts[0];
+  const tail = segments.slice(markerIndex + 1);
+  const expectedLength = tail[0].startsWith("@") ? 2 : 1;
+
+  if (tail.length !== expectedLength) {
+    throw new Error(
+      `Cannot derive a valid package name from lockfile path: ${packagePath}`,
+    );
+  }
+
+  const name = tail.join("/");
 
   if (!isValidPackageName(name)) {
     throw new Error(

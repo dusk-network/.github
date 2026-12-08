@@ -10,6 +10,7 @@ import {
   collectRegistryPackages,
   isExactSemVer,
   JSR_ORIGIN,
+  packageNameFromPath,
   parseArguments,
   patternToRegExp,
   readExceptions,
@@ -475,6 +476,23 @@ describe("registryPackageFromResolvedUrl & collectRegistryPackages", () => {
     assert.equal(entryCount, 1);
     assert.ok(packages.has(`${REGISTRY_ORIGIN}\0string-width`));
     assert.equal(packages.has(`${REGISTRY_ORIGIN}\0string-width-cjs`), false);
+
+    assert.equal(
+      packageNameFromPath("node_modules/@team-node_modules/pkg"),
+      "@team-node_modules/pkg",
+    );
+    assert.equal(
+      packageNameFromPath("packages/ui/node_modules/foo/node_modules/@scope/bar"),
+      "@scope/bar",
+    );
+    assert.throws(
+      () => packageNameFromPath("foo-node_modules/pkg"),
+      /Cannot derive a package name from lockfile path/,
+    );
+    assert.throws(
+      () => packageNameFromPath("node_modules/pkg/extra"),
+      /Cannot derive a valid package name from lockfile path/,
+    );
 
     assert.throws(
       () =>
