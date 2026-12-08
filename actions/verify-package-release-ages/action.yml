@@ -1,0 +1,45 @@
+name: Verify Package Release Ages
+description: >-
+  Verify every registry package in an npm lockfile meets a minimum publication
+  age before installing dependencies.
+
+inputs:
+  days:
+    description: Minimum package publication age in days (positive number, e.g. '0.5' or '7').
+    required: true
+  lockfile:
+    description: Path to the npm lockfile to verify.
+    required: false
+    default: package-lock.json
+  exceptions:
+    description: Path to the emergency release-age exceptions JSON file.
+    required: false
+    default: .npm-release-age-exceptions.json
+  npmrc:
+    description: Path to the .npmrc file providing min-release-age-exclude patterns.
+    required: false
+    default: .npmrc
+  concurrency:
+    description: Maximum number of concurrent registry metadata requests (positive integer).
+    required: false
+    default: '16'
+
+runs:
+  using: composite
+  steps:
+    - name: Verify package release ages
+      shell: bash
+      env:
+        INPUT_DAYS: ${{ inputs.days }}
+        INPUT_LOCKFILE: ${{ inputs.lockfile }}
+        INPUT_EXCEPTIONS: ${{ inputs.exceptions }}
+        INPUT_NPMRC: ${{ inputs.npmrc }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+      run: |
+        set -euo pipefail
+        node "$GITHUB_ACTION_PATH/verify-package-release-ages.mjs" \
+          --days "$INPUT_DAYS" \
+          --lockfile "$INPUT_LOCKFILE" \
+          --exceptions "$INPUT_EXCEPTIONS" \
+          --npmrc "$INPUT_NPMRC" \
+          --concurrency "$INPUT_CONCURRENCY"
